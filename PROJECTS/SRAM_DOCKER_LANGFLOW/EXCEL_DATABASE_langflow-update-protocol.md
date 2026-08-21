@@ -2,13 +2,24 @@
 
 This protocol describes the steps required to safely rebuild and update the Langflow container to the latest available version, while preserving the PostgreSQL database and all persistent data.
 
-**Applies to:** `~/LANGFLOW` deployment (Traefik + Langflow + Postgres via `docker-compose.yaml`)
+**Applies to:** `~/LANGFLOW` deployment (Traefik + Langflow + Postgres via `docker-compose.yaml`), FQDN `nseresearch.analysisnsedata.src.surf-hosted.nl`
 
 ## Prerequisites
 
 - SSH access to `nseresearch` host
 - Working directory: `~/LANGFLOW`
 - Docker and Docker Compose installed and running
+
+## Important: How to Reach Langflow
+
+The `langflow` service has **no published host port**. Access always goes through Traefik on the FQDN defined in `.env` (`MYFQDN`), never through `localhost:7860` on the host.
+
+```bash
+grep MYFQDN .env
+curl -skL https://<value-of-MYFQDN>/api/v1/version; echo
+```
+
+`docker compose exec langflow curl -s http://localhost:7860/api/v1/version` also works, since that tests the app from inside the container, bypassing Traefik.
 
 ## Step 1 — Check current running containers
 
@@ -23,9 +34,10 @@ Confirm that `langflow`, `traefik`, and `db` are currently running/healthy befor
 
 ```bash
 docker compose exec db pg_dump -U langflow langflow > langflow_backup_$(date +%Y%m%d_%H%M).sql
+ls -la langflow_backup_*.sql
 ```
 
-> ⚠️ This step must be run **before** `docker compose down`, since it requires the `db` container to be running.
+> ⚠️ This step must be run **before** `docker compose down`, since it requires the `db` container to be running. If you see `service "db" is not running`, the dump silently produced an empty (0-byte) file — always check the file size with `ls -la` immediately after, and re-run the backup once the containers are back up if it failed.
 
 This creates a timestamped SQL dump as a safety net in case anything breaks after the upgrade.
 
@@ -56,6 +68,8 @@ docker compose build --pull
 The `--pull` flag forces Docker to fetch the latest `langflowai/langflow:latest` base image from Docker Hub instead of reusing a locally cached copy, then rebuilds your custom layer on top of it.
 
 > ℹ️ See the **Troubleshooting** section below if this step fails with a package-manager error such as `apt-get: command not found`.
+>
+> ⚠️ If you use `create-langflow.sh` instead of these manual steps, note that it runs `docker compose up -d --build` **without** `--pull`. This means it can silently reuse a cached `langflow:latest` layer instead of actually fetching the newest version. Add `--pull`, or run `docker compose build --pull` manually first.
 
 ## Step 6 — Start all services
 
@@ -72,17 +86,41 @@ docker compose ps
 docker compose logs -f langflow
 ```
 
-Press `Ctrl+C` to stop following logs once Langflow reports a healthy startup. Then confirm the exact installed version:
+Press `Ctrl+C` to stop following logs once Langflow reports a healthy startup (look for the "Welcome to Langflow" banner). Then confirm the exact installed version using **one** of the following methods:
+
+**Method A — via the Langflow REST API through Traefik (recommended, matches real access path):**
 
 ```bash
-docker compose exec langflow python -c "import langflow; print(langflow.__version__)"
+curl -skL https://<value-of-MYFQDN>/api/v1/version; echo
 ```
 
-Compare this output against the tag retrieved in Step 3.
+**Method B — via `importlib.metadata` inside the container:**
 
-> ⚠️ If this command raises `AttributeError: module 'langflow' has no attribute '__version__'`, the build most likely failed silently and Compose fell back to an older cached image. Re-check the build log from Step 5 before trusting `docker compose ps`'s "Up" status.
+```bash
+docker compose exec langflow python -c "from importlib.metadata import version; print(version('langflow'))"
+```
 
-## Step 8 — Clean up old images (optional)
+Expected output: `{"version":"1.11.4","main_version":"1.11.4","package":"Langflow"}` (Method A) or `1.11.4` (Method B).
+
+> ⚠️ Do **not** use `python -c "import langflow; print(langflow.__version__)"`. Recent Langflow releases no longer expose a top-level `__version__` attribute on the package, so this raises `AttributeError` even when the build and installation succeeded correctly.
+>
+> ⚠️ Do **not** test with `curl http://localhost:7860/...` from the host shell. Since no host port is published for `langflow`, this returns an empty response — it is not a sign of a broken deployment, just the wrong URL.
+>
+> ⚠️ When testing `/api/v1/folders/` or similar routes, use `curl -L` (follow redirects). Without `-L`, a trailing-slash route may return `307` with an empty body, which looks like a failure but is not one. After following the redirect, an unauthenticated request correctly returns `403` — that confirms the API, routing, and auth layer are all working, not that something is broken.
+
+Compare the returned version against the tag retrieved in Step 3.
+
+## Step 8 — Sanity-check the UI itself
+
+Automated endpoint checks are useful but don't fully substitute for confirming the actual application works. Log in through the browser at `https://<value-of-MYFQDN>` and confirm:
+
+- Login succeeds.
+- Existing flows load and open correctly.
+- A flow can be run end-to-end without errors.
+
+This is the most reliable signal that the upgrade succeeded, since some errors (e.g. transient database warnings during startup) can appear in the logs without actually affecting normal usage.
+
+## Step 9 — Clean up old images (optional)
 
 ```bash
 docker image prune -f
@@ -95,11 +133,12 @@ Removes unused, dangling image layers left over from previous builds. This does 
 ```bash
 cd ~/LANGFLOW
 docker compose exec db pg_dump -U langflow langflow > langflow_backup_$(date +%Y%m%d_%H%M).sql
+ls -la langflow_backup_*.sql
 docker compose down
 docker compose build --pull
 docker compose up -d
 docker compose ps
-docker compose exec langflow python -c "import langflow; print(langflow.__version__)"
+curl -skL https://$(grep MYFQDN .env | cut -d= -f2)/api/v1/version; echo
 ```
 
 ## Notes
@@ -171,19 +210,9 @@ error: No package matches 'ffmpeg'
 
 > ⚠️ Always pass `--user root` when testing `microdnf` commands manually. Without it, the container runs as the default Langflow user (uid 1000), which lacks write access to `/var/cache/yum/metadata` and fails with `error: Failed to create: /var/cache/yum/metadata` — a permissions error, not a missing-package error.
 
-Red Hat does not distribute `ffmpeg` through its own repositories (UBI BaseOS/AppStream), due to codec licensing restrictions (H.264/MP3). This is the same policy historically applied on RHEL/CentOS/Fedora. EPEL does not carry `ffmpeg` either, for the same reason. The standard third-party source (RPM Fusion) is not practical to wire into a UBI-minimal container without an active Red Hat subscription/entitlement (the build log shows `Found 0 entitlement certificates`, confirming no subscription is attached).
+Red Hat does not distribute `ffmpeg` through its own repositories (UBI BaseOS/AppStream), due to codec licensing restrictions (H.264/MP3). EPEL does not carry `ffmpeg` either, for the same reason. The standard third-party source (RPM Fusion) is not practical to wire into a UBI-minimal container without an active Red Hat subscription/entitlement (the build log shows `Found 0 entitlement certificates`, confirming no subscription is attached).
 
-**Resolution:** install a statically linked `ffmpeg` binary instead of relying on a package repository. The base image already includes `curl`, `tar`, and `xz`, confirmed via:
-
-```bash
-docker run --rm --user root langflowai/langflow:latest sh -c "command -v curl; command -v tar; command -v xz"
-```
-
-```
-/usr/bin/curl
-/usr/bin/tar
-/usr/bin/xz
-```
+**Resolution:** install a statically linked `ffmpeg` binary instead of relying on a package repository. The base image already includes `curl`, `tar`, and `xz`.
 
 ### Correct RHEL/UBI package names
 
@@ -195,12 +224,14 @@ docker run --rm --user root langflowai/langflow:latest sh -c "command -v curl; c
 
 ### Verified Dockerfile
 
+This Dockerfile has been built and tested successfully end-to-end (`docker build --pull`, all layers completed, image exported without errors, deployed and confirmed running version `1.11.4` in production, with flows loading and running correctly):
+
 ```dockerfile
 FROM langflowai/langflow:latest
 
 USER root
 
-# Install system dependencies for Docling via microdnf
+# Install system dependencies for Docling via microdnf (RHEL/UBI base image)
 RUN microdnf install -y \
     mesa-libGL \
     glib2 \
@@ -226,10 +257,101 @@ USER 1000
 
 ### Things to verify before trusting this in production
 
-- Confirm the build server has outbound HTTPS access to `johnvansickle.com` (may be blocked by SURF network/firewall policy).
-- Confirm `mesa-libGL` and `glib2` install successfully via `microdnf` (these are expected to be present in the default UBI BaseOS/AppStream repos, unlike `ffmpeg`).
-- Watch the `uv pip install 'langflow[docling]'` step for glibc-compatibility issues between RHEL 10.2 and manylinux wheels used by Docling's dependencies (e.g. OpenCV, PDF parsers).
-- Since Langflow's base image can change again without notice, re-run the diagnosis steps above after any future `latest` pull that causes a build failure, rather than assuming the OS/package manager is unchanged.
+- Confirm the build server has outbound HTTPS access to `johnvansickle.com` (may be blocked by SURF network/firewall policy). Confirmed working in this deployment.
+- Confirm `mesa-libGL` and `glib2` install successfully via `microdnf`. Confirmed working.
+- Watch the `uv pip install 'langflow[docling]'` step for glibc-compatibility issues between RHEL 10.2 and manylinux wheels used by Docling's dependencies. No issues observed in this build.
+- Since Langflow's base image can change again without notice, re-run the diagnosis steps above after any future `latest` pull that causes a build failure.
+
+## Troubleshooting: `AttributeError: module 'langflow' has no attribute '__version__'`
+
+This does **not** indicate a failed build. Recent Langflow releases dropped the top-level `__version__` attribute. Use `importlib.metadata.version('langflow')` or `curl .../api/v1/version` instead (see Step 7).
+
+## Troubleshooting: No response from `curl http://localhost:7860/...`
+
+The `langflow` service has no `ports:` entry — only Traefik publishes `80`/`443`/`8080` to the host. `curl http://localhost:7860/...` on the host **always returns empty**, regardless of app health. Always test through the Traefik-routed FQDN, or run curl inside the container with `docker compose exec langflow curl ...`.
+
+## Troubleshooting: `307` / `403` on API endpoints — this is normal
+
+Endpoints like `/api/v1/folders/` redirect (`307`) when called without a trailing slash mismatch, and correctly return `403 Forbidden` for unauthenticated requests. Both are expected behavior confirming the API, Traefik routing, and auth layer are functioning — not signs of a broken deployment. Use `curl -L` to follow the redirect, and authenticate (or test via the browser UI) to get past the `403`.
+
+## Troubleshooting: `MissingGreenlet: greenlet_spawn has not been called`
+
+This can appear transiently in the `langflow` logs during a database query shortly after a rebuild/restart (e.g., while fetching folder metadata). In this deployment, it did **not** recur once the app was fully up, and flows loaded and ran normally afterward — treat it as a possible one-off startup race condition rather than a structural failure, unless it recurs consistently during normal use. If it does recur, make the async driver explicit:
+
+```yaml
+environment:
+  - LANGFLOW_DATABASE_URL=postgresql+psycopg://langflow:langflow@db:5432/langflow
+```
+
+## Troubleshooting: `ValueError: Fernet key must be 32 url-safe base64-encoded bytes`
+
+### Root cause
+
+The default `docker-compose.yaml` ships with a placeholder value that is **not a valid Fernet key**:
+
+```yaml
+- LANGFLOW_SECRET_KEY=a_long_random_string_here_for_security
+```
+
+`LANGFLOW_SECRET_KEY` is used for two separate purposes in Langflow: (1) Fernet-encrypting sensitive fields such as API keys stored in Global Variables, and (2) signing JWT access/refresh tokens for user sessions (HMAC-SHA256). A non-Fernet-compliant string fails the moment the app actually tries to encrypt/decrypt a secret value, raising this `ValueError`. It does **not** affect login, general database content, folder names, or flow definitions — those don't use Fernet. It only breaks operations touching encrypted secret fields (e.g., stored credentials in Global Variables).
+
+### Fix
+
+Generate a valid key and set it explicitly:
+
+```bash
+docker compose exec langflow python -c "from cryptography.fernet import Fernet; print(Fernet.generate_key().decode())"
+```
+
+Update `docker-compose.yaml`:
+
+```yaml
+environment:
+  - LANGFLOW_DATABASE_URL=postgresql://langflow:langflow@db:5432/langflow
+  - LANGFLOW_AUTO_LOGIN=false
+  - LANGFLOW_NEW_USER_SIGNUP=true
+  - LANGFLOW_LANGFLOW_USER_DEFAULT=false
+  - LANGFLOW_CACHE_DIR=/app/langflow/cache
+  - DO_NOT_TRACK=true
+  - LANGFLOW_SUPERUSER=admin
+  - LANGFLOW_SUPERUSER_PASSWORD=<your-superuser-password>
+  - LANGFLOW_SECRET_KEY=<your-generated-fernet-key>
+```
+
+> ⚠️ **Do not leave the old placeholder line in the file alongside the new one.** Defining `LANGFLOW_SECRET_KEY` twice in the same `environment:` list is fragile, ambiguous YAML — remove the placeholder entirely rather than appending the real key below it.
+
+```bash
+cd ~/LANGFLOW
+docker compose down
+docker compose up -d
+docker compose logs -f langflow
+```
+
+### Expected side effect: `InvalidSignatureError: Signature verification failed` on first restart
+
+After rotating `LANGFLOW_SECRET_KEY`, any JWT refresh token issued **before** the change (signed with the old key) will fail signature verification against the new key. This is expected, correct security behavior — a key rotation is supposed to invalidate old sessions — not a new bug.
+
+**Resolution:** simply log in again through the browser. A fresh login issues a new token signed with the new key, and the error does not recur for that session. If other integrations hold a stored refresh token (e.g. API scripts), they will need to re-authenticate as well.
+
+### If secrets were stored before the key fix
+
+If Global Variables containing API keys or credentials were created while the app was running (potentially under a different internal fallback key), check **Settings → Global Variables** in the UI before rotating the key. If those values become unreadable after the fix, they must be re-entered manually — this is unavoidable, since a value encrypted with one key cannot be decrypted with a different one.
+
+## Troubleshooting: `create-langflow.sh` bootstrap script
+
+The repository includes a `create-langflow.sh` bootstrap script that automates initial server setup. Known issues:
+
+- **FQDN parsing bug:** the line
+  ```python
+  print(f'{parts}.{parts}.{parts}.{parts}-{parts}.{parts}')[1][2][3][4][5]
+  ```
+  is invalid Python — `print()` returns `None`, so indexing after it raises `TypeError` whenever the hostname splits into exactly 6 `-`-separated parts. The intended fix is to index **inside** the f-string:
+  ```python
+  print(f'{parts[0]}.{parts[1]}.{parts[2]}.{parts[3]}-{parts[4]}.{parts[5]}')
+  ```
+  On this host the hostname did not split into exactly 6 parts, so execution fell through to the `else` branch (`print(raw)`) and produced a correct FQDN by accident. Do not rely on this for hostnames that do split into 6 parts.
+
+- **No forced pull:** the script runs `docker compose up -d --build` without `--pull`, so it can silently reuse a cached image layer. Add `--pull`, or run `docker compose build --pull` manually before invoking the script. This script is intended for **initial server bootstrap**, not routine version updates — use the manual protocol (Steps 1–9 above) for updates.
 
 ---
 
@@ -262,8 +384,6 @@ Both setups require:
 
 Download the Python 3.11 installer from [python.org](https://www.python.org/downloads/) and run it. Check **Add python.exe to PATH** during installation.
 
-Verify the installation:
-
 ```powershell
 py -3.11 --version
 ```
@@ -276,7 +396,7 @@ py -3.11 -m venv venv
 venv\Scripts\Activate
 ```
 
-If PowerShell blocks the activation script with an execution-policy error, run:
+If PowerShell blocks the activation script:
 
 ```powershell
 Set-ExecutionPolicy -Scope Process -ExecutionPolicy Bypass
@@ -298,8 +418,6 @@ pip install openai==2.54.0 python-dotenv==1.2.2
 python -m spacy download nl_core_news_sm
 ```
 
-This installs the version matching your spaCy release (`3.8.0`).
-
 ### B.2.5 Prepare working directories and credentials
 
 ```powershell
@@ -308,7 +426,7 @@ mkdir data\sqlite
 mkdir data\cache
 ```
 
-Create a `.env` file in the project root containing either Azure OpenAI or WILLMA SURF AI-Hub credentials, for example:
+Create a `.env` file with either Azure OpenAI or WILLMA SURF AI-Hub credentials:
 
 ```
 AZURE_OPENAI_API_KEY=your_key_here
@@ -316,14 +434,12 @@ AZURE_OPENAI_ENDPOINT=https://your-endpoint.openai.azure.com/
 AZURE_OPENAI_DEPLOYMENT=your_deployment_name
 ```
 
-or, for WILLMA SURF AI-Hub:
+or:
 
 ```
 WILLMA_API_KEY=your_key_here
 WILLMA_ENDPOINT=your_endpoint_here
 ```
-
-Ensure the `data` directory is writable by the account running Langflow, since SQLite, cache metadata, and lock files are stored there.
 
 ### B.2.6 Launch Langflow
 
@@ -353,8 +469,6 @@ sudo apt-get update
 sudo apt-get install -y docker-ce docker-ce-cli containerd.io docker-buildx-plugin docker-compose-plugin
 ```
 
-Verify:
-
 ```bash
 docker --version
 docker compose version
@@ -366,8 +480,6 @@ docker compose version
 mkdir -p ~/langflow-standalone
 cd ~/langflow-standalone
 ```
-
-Create a `Dockerfile` pinned to the required version (recommended for a standalone/reproducible flow, rather than tracking `latest`):
 
 ```dockerfile
 FROM langflowai/langflow:1.11.4
@@ -384,7 +496,7 @@ RUN uv run python -m spacy download nl_core_news_sm
 USER 1000
 ```
 
-> ℹ️ This assumes the pinned `1.11.4` tag is still Debian-based. If Langflow backports the RHEL/UBI base to older tags, apply the same `microdnf`/static-`ffmpeg` pattern documented in the Troubleshooting section above.
+> ℹ️ This assumes the pinned `1.11.4` tag is still Debian-based. If Langflow backports the RHEL/UBI base to older tags, apply the `microdnf`/static-`ffmpeg` pattern from the Troubleshooting section above.
 
 ### B.3.3 Create the `.env` file
 
@@ -395,8 +507,6 @@ AZURE_OPENAI_ENDPOINT=https://your-endpoint.openai.azure.com/
 AZURE_OPENAI_DEPLOYMENT=your_deployment_name
 EOF
 ```
-
-Substitute WILLMA SURF AI-Hub variables instead if that is the chosen provider.
 
 ### B.3.4 Create writable data directories
 
@@ -421,7 +531,7 @@ docker run -d \
 
 ```bash
 docker logs -f langflow-standalone
-docker exec langflow-standalone python -c "import langflow; print(langflow.__version__)"
+docker exec langflow-standalone python -c "from importlib.metadata import version; print(version('langflow'))"
 ```
 
 ### B.3.7 Import and configure the flow
@@ -430,12 +540,14 @@ Access Langflow at `http://<VM-IP>:7860`, import `standaloneAzAIHubExcelOpenAnsI
 
 ## B.4 Verification Checklist
 
-- [ ] Python 3.11 active (`python --version` or `py -3.11 --version`)
-- [ ] Langflow 1.11.4 installed (`langflow --version` or via `import langflow`)
+- [ ] Python 3.11 active
+- [ ] Langflow 1.11.4 installed (verify via `importlib.metadata.version('langflow')` or `/api/v1/version`)
 - [ ] `pandas==2.3.3`, `openpyxl==3.1.5`, `SQLAlchemy==2.0.52` installed
 - [ ] `spacy==3.8.15` installed with `nl_core_news_sm==3.8.0` model downloaded
 - [ ] `openai==2.54.0` and `python-dotenv==1.2.2` installed
 - [ ] Excel workbook with survey data accessible to the flow
 - [ ] Writable directory available for SQLite database, cache, and lock files
 - [ ] `.env` file (or Langflow secret storage) contains valid Azure OpenAI or WILLMA SURF AI-Hub credentials
+- [ ] `LANGFLOW_SECRET_KEY` is a valid, generated Fernet key (not a placeholder string)
 - [ ] Flow JSON imported successfully with no missing-component errors
+- [ ] Login, flow loading, and flow execution all confirmed working in the browser UI
